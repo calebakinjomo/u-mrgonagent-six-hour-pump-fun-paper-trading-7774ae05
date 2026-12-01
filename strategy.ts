@@ -183,7 +183,30 @@ interface RidgePos {
   lastValue: number;
 }
 
+/** Fail fast on a parameter set that cannot trade sensibly (bad window, stake or exit). */
+function validateParams(p: Params): void {
+  const bad: string[] = [];
+  if (!Number.isFinite(p.window) || p.window <= 0) bad.push('window');
+  if (!Number.isFinite(p.windowLong) || p.windowLong < p.window) bad.push('windowLong');
+  if (!Number.isFinite(p.minPriceUp) || p.minPriceUp < 0) bad.push('minPriceUp');
+  if (!Number.isFinite(p.maxPriceUp) || p.maxPriceUp < p.minPriceUp) bad.push('maxPriceUp');
+  if (!Number.isFinite(p.stakeSol) || p.stakeSol <= 0) bad.push('stakeSol');
+  if (!Number.isFinite(p.initialSol) || p.initialSol <= 0 || p.initialSol > p.stakeSol) bad.push('initialSol');
+  if (!Number.isFinite(p.addSol) || p.addSol < 0) bad.push('addSol');
+  if (!Number.isFinite(p.minBuySol) || p.minBuySol <= 0) bad.push('minBuySol');
+  if (!Number.isFinite(p.stopLoss) || p.stopLoss < 0 || p.stopLoss >= 1) bad.push('stopLoss');
+  if (!Number.isFinite(p.trail) || p.trail < 0 || p.trail >= 1) bad.push('trail');
+  if (!Number.isFinite(p.trailArm) || p.trailArm < 0) bad.push('trailArm');
+  if (!Number.isFinite(p.maxHold) || p.maxHold <= 0) bad.push('maxHold');
+  if (!Number.isFinite(p.minAge) || p.minAge < 0) bad.push('minAge');
+  if (!Number.isFinite(p.maxEntries) || p.maxEntries < 1) bad.push('maxEntries');
+  if (!Number.isFinite(p.maxMain) || p.maxMain < 1) bad.push('maxMain');
+  if (!Number.isFinite(p.targetCoins) || p.targetCoins < 0) bad.push('targetCoins');
+  if (bad.length > 0) throw new Error(`RidgeRunner: invalid params: ${bad.join(', ')}`);
+}
+
 export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
+  validateParams(p);
   const books = new Map<Pubkey, RidgeBook>();
   const open = new Map<Pubkey, RidgePos>();
   /** Probe round trips in flight, by mint: false while buying, true once selling. */
@@ -206,6 +229,8 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
 
   /** Two-window entry signal on a curve's book at slot `now`. */
   const signalOk = (b: RidgeBook, now: number, rqSol: number): boolean => {
+    // Defensive: a non-finite reserve size must never pass the entry filter.
+    if (!Number.isFinite(rqSol)) return false;
     if (rqSol < p.minRqSol || rqSol > p.maxRqSol) return false;
     if (b.created === null || now - b.created < p.minAge) return false;
     const from = now - p.window;
@@ -260,6 +285,8 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
     if (p.minNetShare > 0 && (netLong <= 0 || buySol - sellSol < p.minNetShare * netLong)) return false;
     if (startPrice <= 0 || startLong <= 0) return false;
     const up = last / startPrice - 1;
+    // A non-finite rise (bad tick data) is not a signal.
+    if (!Number.isFinite(up)) return false;
     if (up < p.minPriceUp || up > p.maxPriceUp) return false;
     const upLong = last / startLong - 1;
     if (p.minPriceUpLong > 0 && upLong < p.minPriceUpLong) return false;
@@ -284,6 +311,17 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
     return net;
   };
 
+  /** Close value of a holding in SOL, curve fee and one tx fee deducted. */
+  const closeValue = (tokens: number, vq: number, vt: number, txFee: number): number =>
+    ((tokens * vq) / (vt + tokens) / LAMPORTS) * (1 - CURVE_FEE) - txFee;
+
+  /** Drop ticks older than `keep` slots from a book, keeping signal windows cheap. */
+  const trimBook = (b: RidgeBook, now: number): void => {
+    let cut = 0;
+    while (cut < b.ticks.length && b.ticks[cut]!.slot <= now - keep) cut++;
+    if (cut > 0) b.ticks.splice(0, cut);
+  };
+
   return {
     onBatch(state: BotState, batch: Batch): OrderInput[] {
       const now = batch.slot;
@@ -304,19 +342,25 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
         } else if (e.event === 'TradeEvent') {
           const b = bookOf(e.mint);
           const sol = Number(e.sol_amount) / LAMPORTS;
-          b.ticks.push({ slot: e.slot, buy: e.is_buy, sol, user: e.user, price: Number(e.virtual_quote_reserves) / Number(e.virtual_token_reserves) });
+          const price = Number(e.virtual_quote_reserves) / Number(e.virtual_token_reserves);
+          // Defensive: a malformed trade (zero reserves, non-finite size or price)
+          // must never poison the book — skip it instead of recording NaN/Infinity.
+          if (!Number.isFinite(sol) || !Number.isFinite(price) || price <= 0) continue;
+          b.ticks.push({ slot: e.slot, buy: e.is_buy, sol, user: e.user, price });
           traded.add(e.mint);
         }
       }
-      for (const mint of traded) {
-        const b = books.get(mint)!;
-        let cut = 0;
-        while (cut < b.ticks.length && b.ticks[cut]!.slot <= now - keep) cut++;
-        if (cut > 0) b.ticks.splice(0, cut);
-      }
+      for (const mint of traded) trimBook(books.get(mint)!, now);
       const marks = new Map(batch.marks.map((m) => [m.mint, m] as const));
       const pendingByMint = new Map<Pubkey, number>();
       for (const po of state.pending.values()) pendingByMint.set(po.order.mint, (pendingByMint.get(po.order.mint) ?? 0) + 1);
+      /** True when a sell order for `mint` is already waiting to fill. */
+      const hasPendingSell = (mint: Pubkey): boolean => {
+        for (const po of state.pending.values()) {
+          if (po.order.mint === mint && po.order.side === 'sell') return true;
+        }
+        return false;
+      };
 
       const orders: OrderInput[] = [];
       const cap = state.hello.caps.max_orders_per_batch;
@@ -341,21 +385,20 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
         const vq = mk ? Number(mk.virtual_quote_reserves) : Number(curve.virtual_quote_reserves);
         const vt = mk ? Number(mk.virtual_token_reserves) : Number(curve.virtual_token_reserves);
         const tokens = Number(held.token_amount);
-        const value = ((tokens * vq) / (vt + tokens) / LAMPORTS) * (1 - CURVE_FEE) - tx;
+        const value = closeValue(tokens, vq, vt, tx);
         const cost = Number(held.cost_lamports) / LAMPORTS;
         if (value > pos.peakValue) pos.peakValue = value;
         pos.lastValue = value;
+        // A non-finite close value (zero reserves) can neither trigger nor clear
+        // an exit: leave the position alone until the next batch reprices it.
+        if (!Number.isFinite(value)) continue;
         let exit = pos.exiting;
         if (!exit && value < cost * (1 - p.stopLoss)) exit = true;
         if (!exit && pos.peakValue >= cost * (1 + p.trailArm) && value < pos.peakValue * (1 - p.trail)) exit = true;
         if (!exit && now - pos.opened > p.maxHold) exit = true;
         if (!exit) continue;
         pos.exiting = true;
-        if (pendingByMint.has(mint)) {
-          let sellPending = false;
-          for (const po of state.pending.values()) if (po.order.mint === mint && po.order.side === 'sell') sellPending = true;
-          if (sellPending) continue;
-        }
+        if (pendingByMint.has(mint) && hasPendingSell(mint)) continue;
         if (orders.length >= cap) break;
         orders.push({ side: 'sell', mint, token_amount: held.token_amount, max_slippage_bps: 10_000 });
       }
@@ -380,6 +423,12 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
       let mainLeft = p.maxMain - open.size;
       let exposure = 0;
       for (const [mint, pos] of open) exposure += Math.max(pos.invested, Number(state.positions.get(mint)?.cost_lamports ?? 0n) / LAMPORTS);
+      /** Size a buy in SOL from the per-mint cap, the wanted size, exposure and free cash. */
+      const sizeBuy = (wantSol: number, capSol: number): number => {
+        let amount = Math.min(capSol, wantSol, p.maxExposureSol - exposure);
+        if (amount > free - tx) amount = free - tx;
+        return amount;
+      };
       for (const mint of traded) {
         if (orders.length >= cap) break;
         const curve = state.curves.get(mint);
@@ -409,8 +458,7 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
           want = Math.min(p.addSol, p.stakeSol - pos.invested);
         }
         const capSol = Math.floor(Number(state.maxBuyLamports(mint))) / LAMPORTS;
-        let amount = Math.min(capSol, want, p.maxExposureSol - exposure);
-        if (amount > free - tx) amount = free - tx;
+        const amount = sizeBuy(want, capSol);
         if (amount < p.minBuySol) continue;
         const lamports = BigInt(Math.floor(amount * LAMPORTS));
         orders.push({ side: 'buy', mint, quote_lamports: lamports, max_slippage_bps: p.buySlipBps });
